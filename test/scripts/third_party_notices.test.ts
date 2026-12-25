@@ -22,8 +22,9 @@
 // @vitest-environment node
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import tailwindcss from "@tailwindcss/vite";
 import { build, normalizePath } from "vite";
 import { VitePWA } from "vite-plugin-pwa";
@@ -154,32 +155,66 @@ it.each(["styles", "entry", "mixed", "plain"])("reports only bundled CSS imports
     expect(notices).not.toContain("workbox-");
 });
 
-it("includes precisely the generated Workbox runtime before precaching the notices", async () => {
-    const outDir = mkdtempSync(join(tmpdir(), "notice-pwa-"));
-    try {
-        await build({
-            configFile: false,
-            logLevel: "silent",
-            publicDir: false,
-            plugins: [
-                thirdPartyNotices(),
-                VitePWA({ manifest: false, workbox: { globPatterns: ["**/*.js", "THIRD-PARTY-NOTICES.txt"] } }),
-            ],
-            build: { outDir, rolldownOptions: { input: "data:text/javascript,console.log(1)" } },
-        });
-        const runtime = readdirSync(outDir).find((name) => /^workbox-.*\.js$/.test(name));
-        if (!runtime) throw new Error("Missing Workbox runtime");
-        const code = readFileSync(join(outDir, runtime), "utf8");
-        const notices = readFileSync(join(outDir, "THIRD-PARTY-NOTICES.txt"), "utf8");
-        const packages = [...code.matchAll(/workbox:([\w-]+):/g)].map((match) => `workbox-${match[1]}`);
-        expect(packages).toContain("workbox-precaching");
-        for (const name of packages) expectNotice(notices, name);
-        expect(notices.match(/^workbox-[\w-]+(?=@)/gm)?.sort()).toEqual(packages.sort());
-        expect(notices).not.toMatch(/tailwindcss@|@nuxt\/ui@/);
-        const revision = createHash("md5").update(notices).digest("hex");
-        const worker = readFileSync(join(outDir, "sw.js"), "utf8");
-        expect(worker.match(/THIRD-PARTY-NOTICES\.txt",\s*"?revision"?:\s*"([^"]+)"/)?.[1]).toBe(revision);
-    } finally {
-        rmSync(outDir, { recursive: true, force: true });
-    }
-}, 15000);
+it.each(["external", "inline", "disabled"])(
+    "reports the shipped Workbox runtime and loader (%s)",
+    async (mode) => {
+        const outDir = mkdtempSync(join(tmpdir(), "notice-pwa-"));
+        const plugin = thirdPartyNotices();
+        try {
+            await build({
+                configFile: false,
+                logLevel: "silent",
+                publicDir: false,
+                plugins: [
+                    plugin,
+                    VitePWA({
+                        integration: plugin.api,
+                        disable: mode === "disabled",
+                        manifest: false,
+                        workbox: {
+                            globPatterns: ["**/*.js", "THIRD-PARTY-NOTICES.txt"],
+                            inlineWorkboxRuntime: mode === "inline" ? true : undefined,
+                        },
+                    }),
+                ],
+                build: { outDir, rolldownOptions: { input: "data:text/javascript,console.log(1)" } },
+            });
+            const files = readdirSync(outDir);
+            const runtime = files.find((name) => /^workbox-.*\.js$/.test(name));
+            const notices = readFileSync(join(outDir, "THIRD-PARTY-NOTICES.txt"), "utf8");
+            const loader = "@trickfilm400/rollup-plugin-off-main-thread";
+            expect(Boolean(runtime)).toBe(mode === "external");
+            if (mode === "disabled") {
+                expect(files).not.toContain("sw.js");
+                expect(notices).toBe("");
+                return;
+            }
+            const worker = readFileSync(join(outDir, "sw.js"), "utf8");
+            expect(/self\.define\s*=/.test(worker)).toBe(mode === "external");
+            if (mode === "external") {
+                const pwa = createRequire(import.meta.resolve("vite-plugin-pwa"));
+                const generator = createRequire(pwa.resolve("workbox-build"));
+                const dir = dirname(generator.resolve(`${loader}/package.json`));
+                const { version } = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+                const header = readFileSync(join(dir, "loader.ejs"), "utf8").match(/^\/\*\*[\s\S]*?\*\//)?.[0];
+                const license = readFileSync(join(dir, "LICENSE"), "utf8").trim();
+                expect(header).toContain("Google Inc. All Rights Reserved.");
+                expect(notices.split(`${loader}@`)).toHaveLength(2);
+                expect(notices).toContain(`${loader}@${version} (Apache-2.0)\n\n${header}\n\n${license}`);
+            } else {
+                expect(notices).not.toContain(loader);
+            }
+            const code = runtime ? readFileSync(join(outDir, runtime), "utf8") : worker;
+            const packages = [...code.matchAll(/workbox:([\w-]+):/g)].map((match) => `workbox-${match[1]}`);
+            expect(packages).toContain("workbox-precaching");
+            for (const name of packages) expectNotice(notices, name);
+            expect(notices.match(/^workbox-[\w-]+(?=@)/gm)?.sort()).toEqual(packages.sort());
+            expect(notices).not.toMatch(/tailwindcss@|@nuxt\/ui@/);
+            const revision = createHash("md5").update(notices).digest("hex");
+            expect(worker.match(/THIRD-PARTY-NOTICES\.txt",\s*"?revision"?:\s*"([^"]+)"/)?.[1]).toBe(revision);
+        } finally {
+            rmSync(outDir, { recursive: true, force: true });
+        }
+    },
+    15000,
+);

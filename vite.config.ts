@@ -154,6 +154,8 @@ function isCycleBreakingImport(warning: { message?: string }) {
     return CYCLE_BREAKING_DYNAMIC_IMPORTS.some((id) => message.includes(`${id} is dynamically imported by`));
 }
 
+const notices = thirdPartyNotices();
+
 export default defineConfig({
     base: "./", // Important for production APK asset paths
     define: {
@@ -186,7 +188,7 @@ export default defineConfig({
         },
     },
     plugins: [
-        thirdPartyNotices(),
+        notices,
         settingsSearchIndexPlugin(),
         vue(),
         ui(nuxtUiViteOptions),
@@ -209,6 +211,7 @@ export default defineConfig({
             ],
         }).filter((plugin) => plugin.name === "vite-plugin-static-copy:build"),
         VitePWA({
+            integration: notices.api,
             registerType: "prompt",
             workbox: {
                 globPatterns: ["**/*.{js,css,html,ico,png,svg,json,mcm,gltf}", "THIRD-PARTY-NOTICES.txt"],

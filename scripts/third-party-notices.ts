@@ -24,6 +24,7 @@ import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { parse } from "postcss";
 import { normalizePath, type Plugin } from "vite";
+import type { PWAIntegration, VitePWAOptions } from "vite-plugin-pwa";
 import lucide from "@iconify-json/lucide/package.json" with { type: "json" };
 
 type Notice = { name: string; version: string; identifier?: string; text?: string };
@@ -98,15 +99,16 @@ function terms({ name, text }: Notice) {
     }
 }
 
-function includePackage(notices: Notice[], dir: string, file = "LICENSE") {
+function includePackage(notices: Notice[], dir: string, file = "LICENSE", header?: string) {
     const { name, version, license } = JSON.parse(read(`${dir}/package.json`));
     if (notices.some((entry) => entry.name === name && entry.version === version)) return;
-    notices.push({ name, version, identifier: license, text: read(`${dir}/${file}`) });
+    const text = read(`${dir}/${file}`);
+    notices.push({ name, version, identifier: license, text: header ? `${header}\n\n${text}` : text });
 }
 
 // generateSW bundles precacheAndRoute separately after Vite writes the notices.
 // Resolve its runtime from the generator, not the version markers in the minified JS.
-function includePrecacheRuntime(notices: Notice[]) {
+function includePrecacheRuntime(notices: Notice[], inlineWorkboxRuntime = false) {
     const pwa = createRequire(import.meta.resolve("vite-plugin-pwa"));
     const generator = createRequire(pwa.resolve("workbox-build"));
     const precaching = generator.resolve("workbox-precaching/package.json");
@@ -115,14 +117,26 @@ function includePrecacheRuntime(notices: Notice[]) {
     for (const name of ["workbox-core", "workbox-routing", "workbox-strategies"]) {
         includePackage(notices, dirname(runtime.resolve(`${name}/package.json`)));
     }
+    // For a separate runtime, workbox-build prepends this package's AMD loader to sw.js.
+    if (!inlineWorkboxRuntime) {
+        const dir = dirname(generator.resolve("@trickfilm400/rollup-plugin-off-main-thread/package.json"));
+        const header = sourceNotice(`${dir}/loader.ejs`, /^\/\*\*[\s\S]*?\*\//);
+        includePackage(notices, dir, "LICENSE", header);
+    }
 }
 
-export function thirdPartyNotices(): Plugin {
+export function thirdPartyNotices(): Plugin<PWAIntegration> {
     const fileName = "THIRD-PARTY-NOTICES.json";
     const styles = new Map<string, Set<string>>();
+    let pwa: Partial<VitePWAOptions> | undefined;
     return {
         name: "third-party-notices",
         apply: "build",
+        api: {
+            configureOptions(_, options) {
+                pwa = options;
+            },
+        },
         config: () => ({ build: { license: { fileName } } }),
         // Tailwind inlines CSS imports before Vite collects chunk module IDs.
         transform: {
@@ -170,8 +184,15 @@ export function thirdPartyNotices(): Plugin {
                         }
                     }
                 }
-                const pwa = config.plugins.find((plugin) => plugin.name === "vite-plugin-pwa");
-                if (pwa?.api?.disabled === false && !config.build.ssr) includePrecacheRuntime(notices);
+                if (
+                    pwa &&
+                    !config.build.ssr &&
+                    !pwa.disable &&
+                    !pwa.selfDestroying &&
+                    pwa.strategies !== "injectManifest"
+                ) {
+                    includePrecacheRuntime(notices, pwa.workbox?.inlineWorkboxRuntime);
+                }
                 const sections = notices.map((notice) => {
                     const { name, version, identifier } = notice;
                     const title = `${name}@${version}${identifier ? ` (${identifier})` : ""}`;
