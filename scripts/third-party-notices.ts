@@ -20,8 +20,10 @@
  */
 
 import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import type { Plugin } from "vite";
+import { createRequire } from "node:module";
+import { dirname, resolve } from "node:path";
+import { parse } from "postcss";
+import { normalizePath, type Plugin } from "vite";
 import lucide from "@iconify-json/lucide/package.json" with { type: "json" };
 
 type Notice = { name: string; version: string; identifier?: string; text?: string };
@@ -96,12 +98,47 @@ function terms({ name, text }: Notice) {
     }
 }
 
+function includePackage(notices: Notice[], dir: string, file = "LICENSE") {
+    const { name, version, license } = JSON.parse(read(`${dir}/package.json`));
+    if (notices.some((entry) => entry.name === name && entry.version === version)) return;
+    notices.push({ name, version, identifier: license, text: read(`${dir}/${file}`) });
+}
+
+// generateSW bundles precacheAndRoute separately after Vite writes the notices.
+// Resolve its runtime from the generator, not the version markers in the minified JS.
+function includePrecacheRuntime(notices: Notice[]) {
+    const pwa = createRequire(import.meta.resolve("vite-plugin-pwa"));
+    const generator = createRequire(pwa.resolve("workbox-build"));
+    const precaching = generator.resolve("workbox-precaching/package.json");
+    const runtime = createRequire(precaching);
+    includePackage(notices, dirname(precaching));
+    for (const name of ["workbox-core", "workbox-routing", "workbox-strategies"]) {
+        includePackage(notices, dirname(runtime.resolve(`${name}/package.json`)));
+    }
+}
+
 export function thirdPartyNotices(): Plugin {
     const fileName = "THIRD-PARTY-NOTICES.json";
+    const styles = new Map<string, Set<string>>();
     return {
         name: "third-party-notices",
         apply: "build",
         config: () => ({ build: { license: { fileName } } }),
+        // Tailwind inlines CSS imports before Vite collects chunk module IDs.
+        transform: {
+            order: "pre",
+            filter: { id: /\.css$/ },
+            handler(code, id) {
+                const imports = new Set<string>();
+                if (code.includes("@import")) {
+                    parse(code).walkAtRules("import", ({ params }) => {
+                        const name = params.match(/^["'](tailwindcss|@nuxt\/ui)["']/)?.[1];
+                        if (name) imports.add(name);
+                    });
+                }
+                styles.set(id, imports);
+            },
+        },
         generateBundle: {
             order: "post",
             handler(_, bundle) {
@@ -119,6 +156,22 @@ export function thirdPartyNotices(): Plugin {
                         text: readFileSync(resolve(import.meta.dirname, "licenses/lucide.txt"), "utf8"),
                     });
                 }
+                const config = this.environment.config;
+                // A CSS entry can be emitted as an asset without a JavaScript chunk.
+                for (const file of Object.values(bundle)) {
+                    if (file.type === "asset" && !file.fileName.endsWith(".css")) continue;
+                    const ids =
+                        file.type === "chunk"
+                            ? file.moduleIds
+                            : file.originalFileNames.map((path) => normalizePath(resolve(config.root, path)));
+                    for (const id of ids) {
+                        for (const name of styles.get(id) ?? []) {
+                            includePackage(notices, name, name === "@nuxt/ui" ? "LICENSE.md" : "LICENSE");
+                        }
+                    }
+                }
+                const pwa = config.plugins.find((plugin) => plugin.name === "vite-plugin-pwa");
+                if (pwa?.api?.disabled === false && !config.build.ssr) includePrecacheRuntime(notices);
                 const sections = notices.map((notice) => {
                     const { name, version, identifier } = notice;
                     const title = `${name}@${version}${identifier ? ` (${identifier})` : ""}`;

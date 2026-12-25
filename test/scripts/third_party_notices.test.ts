@@ -20,8 +20,13 @@
  */
 
 // @vitest-environment node
-import { readFileSync } from "node:fs";
-import { build } from "vite";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import tailwindcss from "@tailwindcss/vite";
+import { build, normalizePath } from "vite";
+import { VitePWA } from "vite-plugin-pwa";
 import { expect, it } from "vitest";
 import { thirdPartyNotices } from "../../scripts/third-party-notices";
 
@@ -84,4 +89,97 @@ it("ships the notices of bundled dependencies, including lazy imports and split 
     check("@iconify-json/lucide", "Lucide Icons and Contributors");
     check("@iconify-json/lucide", "Cole Bemis");
     expect(section("leaflet")).toBe("");
+    expect(section("tailwindcss")).toBe("");
 });
+
+function expectNotice(notices: string, name: string, file = "LICENSE") {
+    const { version } = JSON.parse(readFileSync(`node_modules/${name}/package.json`, "utf8"));
+    const sections = notices.split(/\n\n(?=\S+@\d+\.)/).filter((part) => part.startsWith(`${name}@`));
+    expect.soft(sections, name).toHaveLength(1);
+    expect
+        .soft(sections[0], name)
+        .toBe(`${name}@${version} (MIT)\n\n${readFileSync(`node_modules/${name}/${file}`, "utf8").trim()}`);
+}
+
+it.each(["styles", "entry", "mixed", "plain"])("reports only bundled CSS imports for a %s input", async (input) => {
+    const css = normalizePath(resolve("test/fixture.css"));
+    const plain = normalizePath(resolve("test/plain.css"));
+    const result = await build({
+        root: resolve("test"),
+        configFile: false,
+        logLevel: "silent",
+        plugins: [
+            thirdPartyNotices(),
+            tailwindcss(),
+            {
+                name: "styles",
+                async buildStart() {
+                    // Transform an unreferenced stylesheet without shipping it.
+                    if (input === "plain") await this.load({ id: css });
+                },
+                resolveId(id) {
+                    if (id === "styles") return css;
+                    if (id === "plain") return plain;
+                    if (id === input) return id;
+                },
+                load(id) {
+                    if (id === plain) return '/* @import "tailwindcss"; */ body { margin: 0 }';
+                    if (id === "entry") return 'import "styles"';
+                    if (id === "mixed")
+                        return `import "styles";
+                        import colors from "tailwindcss/colors";
+                        import { formatFileSize } from "@nuxt/ui/utils/file";
+                        console.log(colors, formatFileSize(1));`;
+                    if (id === css) return '@import "tailwindcss" source(none); @import "@nuxt/ui";';
+                },
+            },
+        ],
+        resolve: { alias: { "#build/ui.css": resolve("node_modules/@nuxt/ui/.nuxt/ui.static.css") } },
+        build: { write: false, rolldownOptions: { input: input === "mixed" ? ["mixed", "styles"] : input } },
+    });
+    if (!("output" in result)) throw new Error("Expected a single Vite output");
+    const styles = result.output.find((file) => file.fileName.endsWith(".css"));
+    const asset = result.output.find((file) => file.fileName === "THIRD-PARTY-NOTICES.txt");
+    if (asset?.type !== "asset") throw new Error("Missing third-party notices");
+    const notices = String(asset.source);
+    if (input === "plain") {
+        expect(styles?.type === "asset" && styles.source).toContain("margin:0");
+        expect(notices).toBe("");
+        return;
+    }
+    expect(styles?.type === "asset" && styles.source).toContain("--ui-header-height");
+    expectNotice(notices, "tailwindcss");
+    expectNotice(notices, "@nuxt/ui", "LICENSE.md");
+    if (input !== "mixed") expect(notices).not.toContain("@iconify-json/lucide@");
+    expect(notices).not.toContain("workbox-");
+});
+
+it("includes precisely the generated Workbox runtime before precaching the notices", async () => {
+    const outDir = mkdtempSync(join(tmpdir(), "notice-pwa-"));
+    try {
+        await build({
+            configFile: false,
+            logLevel: "silent",
+            publicDir: false,
+            plugins: [
+                thirdPartyNotices(),
+                VitePWA({ manifest: false, workbox: { globPatterns: ["**/*.js", "THIRD-PARTY-NOTICES.txt"] } }),
+            ],
+            build: { outDir, rolldownOptions: { input: "data:text/javascript,console.log(1)" } },
+        });
+        const runtime = readdirSync(outDir).find((name) => /^workbox-.*\.js$/.test(name));
+        if (!runtime) throw new Error("Missing Workbox runtime");
+        const code = readFileSync(join(outDir, runtime), "utf8");
+        const notices = readFileSync(join(outDir, "THIRD-PARTY-NOTICES.txt"), "utf8");
+        const packages = [...code.matchAll(/workbox:([\w-]+):/g)].map((match) => `workbox-${match[1]}`);
+        expect(packages).toContain("workbox-precaching");
+        for (const name of packages) expectNotice(notices, name);
+        expect(notices.match(/^workbox-[\w-]+(?=@)/gm)?.sort()).toEqual(packages.sort());
+        expect(notices).not.toMatch(/tailwindcss@|@nuxt\/ui@/);
+        const revision = createHash("md5").update(notices).digest("hex");
+        const worker = readFileSync(join(outDir, "sw.js"), "utf8");
+        expect(worker.match(/THIRD-PARTY-NOTICES\.txt",\s*"?revision"?:\s*"([^"]+)"/)?.[1]).toBe(revision);
+    } finally {
+        rmSync(outDir, { recursive: true, force: true });
+    }
+}, 15000);
