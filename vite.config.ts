@@ -11,6 +11,7 @@ import ui from "@nuxt/ui/vite";
 import settingsSearchIndexPlugin from "./scripts/vite-plugin-settings-search.mjs";
 import nuxtUiViteOptions from "./nuxt-ui.vite.ts";
 import { getCommitHash } from "./scripts/git-commit-hash.ts";
+import { thirdPartyNotices } from "./scripts/third-party-notices.ts";
 
 const commitHash = getCommitHash({ cwd: import.meta.dirname });
 
@@ -185,6 +186,7 @@ export default defineConfig({
         },
     },
     plugins: [
+        thirdPartyNotices(),
         settingsSearchIndexPlugin(),
         vue(),
         ui(nuxtUiViteOptions),
@@ -209,7 +211,7 @@ export default defineConfig({
         VitePWA({
             registerType: "prompt",
             workbox: {
-                globPatterns: ["**/*.{js,css,html,ico,png,svg,json,mcm,gltf}"],
+                globPatterns: ["**/*.{js,css,html,ico,png,svg,json,mcm,gltf}", "THIRD-PARTY-NOTICES.txt"],
                 // 5MB
                 maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
             },
