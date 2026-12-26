@@ -37,6 +37,7 @@ it("ships the notices of bundled dependencies, including lazy imports and split 
         logLevel: "silent",
         plugins: [
             thirdPartyNotices(),
+            VitePWA({ disable: true }),
             {
                 name: "fixture",
                 resolveId: (id) => (id === "entry" || id === "virtual:renamed-icons" ? id : null),
@@ -44,6 +45,8 @@ it("ships the notices of bundled dependencies, including lazy imports and split 
                     if (id === "virtual:renamed-icons") return 'export const icon = "arrow-down"';
                     if (id !== "entry") return null;
                     return `export { default as uid } from "short-unique-id";
+                            export { registerSW } from "virtual:pwa-register";
+                            export { twJoin } from "tailwind-merge";
                             export { deflate } from "pako";
                             export { icon } from "virtual:renamed-icons";
                             export { formatFileSize } from "@nuxt/ui/utils/file";
@@ -65,7 +68,7 @@ it("ships the notices of bundled dependencies, including lazy imports and split 
     const asset = result.output.find((file) => file.fileName === "THIRD-PARTY-NOTICES.txt");
     if (asset?.type !== "asset") throw new Error("Missing third-party notices");
     const sections = String(asset.source).split(/\n\n(?=\S+@\d+\.)/);
-    const section = (name: string) => sections.find((part) => part.startsWith(name + "@")) ?? "";
+    const section = (name: string) => sections.find((part) => part.startsWith(`${name}@`)) ?? "";
     const check = (name: string, credit: string) => expect.soft(section(name).includes(credit), name).toBe(true);
     check(
         "@rapideditor/country-coder",
@@ -73,6 +76,14 @@ it("ships the notices of bundled dependencies, including lazy imports and split 
     );
     check("short-unique-id", "Short Unique ID Contributors");
     check("short-unique-id", "END OF TERMS AND CONDITIONS");
+    expectNotice(String(asset.source), "vite-plugin-pwa");
+    check(
+        "vite",
+        readFileSync("node_modules/vite/LICENSE.md", "utf8").split("# Licenses of bundled dependencies")[0].trim(),
+    );
+    expect(section("vite")).not.toContain("# Licenses of bundled dependencies");
+    check("tailwind-merge", readFileSync("node_modules/tailwind-merge/LICENSE.md", "utf8").trim());
+    check("tailwind-merge", "Copyright (c) Luke Edwards");
     check("pako", readFileSync("node_modules/pako/LICENSE", "utf8").trim());
     check("pako", "Jean-loup Gailly and Mark Adler");
     check("pako", "This notice may not be removed or altered from any source distribution.");
@@ -209,7 +220,7 @@ it.each(["external", "inline", "disabled"])(
             expect(packages).toContain("workbox-precaching");
             for (const name of packages) expectNotice(notices, name);
             expect(notices.match(/^workbox-[\w-]+(?=@)/gm)?.sort()).toEqual(packages.sort());
-            expect(notices).not.toMatch(/tailwindcss@|@nuxt\/ui@/);
+            expect(notices).not.toMatch(/tailwindcss@|@nuxt\/ui@|vite-plugin-pwa@|vite@/);
             const revision = createHash("md5").update(notices).digest("hex");
             expect(worker.match(/THIRD-PARTY-NOTICES\.txt",\s*"?revision"?:\s*"([^"]+)"/)?.[1]).toBe(revision);
         } finally {

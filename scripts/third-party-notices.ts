@@ -94,6 +94,20 @@ function terms({ name, text }: Notice) {
             if (!header?.includes("source distribution.")) throw new Error("Missing pako zlib notice");
             return [text, header];
         }
+        case "tailwind-merge":
+            return [
+                text,
+                sourceNotice(
+                    "tailwind-merge/dist/bundle-mjs.mjs",
+                    /\/\*\*\s*\* The code in this file is copied from .*\/clsx\b[\s\S]*?\*\//,
+                ),
+            ];
+        case "vite": {
+            // The preload helper ships without the build tool's bundled dependencies.
+            const core = text?.match(/^([\s\S]+?)\n# Licenses of bundled dependencies/)?.[1].trim();
+            if (!core) throw new Error("Missing Vite core licence");
+            return [core];
+        }
         default:
             return [text];
     }
@@ -179,6 +193,11 @@ export function thirdPartyNotices(): Plugin<PWAIntegration> {
                             ? file.moduleIds
                             : file.originalFileNames.map((path) => normalizePath(resolve(config.root, path)));
                     for (const id of ids) {
+                        // These virtual modules ship client code outside Vite's node_modules scan.
+                        if (id.startsWith("/@vite-plugin-pwa/virtual:pwa-register")) {
+                            includePackage(notices, "vite-plugin-pwa");
+                        }
+                        if (id === "\0vite/preload-helper.js") includePackage(notices, "vite", "LICENSE.md");
                         for (const name of styles.get(id) ?? []) {
                             includePackage(notices, name, name === "@nuxt/ui" ? "LICENSE.md" : "LICENSE");
                         }
